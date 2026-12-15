@@ -3,7 +3,7 @@ name: Alt text audit
 on:
   push:
     branches: [main]
-    paths-ignore: [alt-audit.csv]
+    paths-ignore: [alt-audit.csv, alt-audit-text.csv]
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
@@ -39,6 +39,6 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add alt-audit.csv
+          git add alt-audit.csv alt-audit-text.csv
           git diff --cached --quiet || git commit -m "Update alt text audit results"
           git push

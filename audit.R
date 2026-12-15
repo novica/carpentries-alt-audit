@@ -83,8 +83,11 @@ audit_chunks <- function(path, lines) {
   for (s in starts) {
     e <- s + which(str_detect(lines[(s + 1):length(lines)], "^\\s*```+\\s*$"))[1]
     if (is.na(e)) next
-    header <- lines[s]
-    body <- if (e - 1 > s) lines[(s + 1):(e - 1)] else character()
+    # A header may run over several lines, e.g. a fig.alt string with a line break.
+    h <- s
+    while (h < e - 1 && !str_detect(lines[h], "\\}\\s*$")) h <- h + 1
+    header <- paste(lines[s:h], collapse = "\n")
+    body <- if (e - 1 > h) lines[(h + 1):(e - 1)] else character()
     optstr <- paste(c(header, str_subset(body, "^\\s*#\\|")), collapse = " ")
     if (str_detect(optstr, "eval\\s*[=:]\\s*(FALSE|false|F\\b)")) next
     code <- str_subset(body, "^\\s*#", negate = TRUE)
@@ -97,6 +100,7 @@ audit_chunks <- function(path, lines) {
     hidden <- str_detect(optstr, "include\\s*[=:]\\s*(FALSE|false)") ||
       str_detect(optstr, "fig[.-]show\\s*[=:]\\s*['\"]?hide")
     if (hidden || !length(res$kinds)) next
+    alt_text <- chunk_alt_text(header, optstr, body)
     status <- if (global_alt || str_detect(optstr, "fig[.-]alt") ||
                   any(str_detect(body, "labs\\(.*\\balt\\s*="))) "alt"
               else if (str_detect(optstr, "fig[.-]cap")) "caption_only"
@@ -105,10 +109,40 @@ audit_chunks <- function(path, lines) {
       file = path, line = s, type = "chunk",
       what = paste0(coalesce_na(str_match(header, "\\{(?:r|python)[ ,]*([^,}= ]+)\\s*[,}]")[, 2], "<unnamed>"),
                     " [", paste(res$kinds, collapse = "+"), "]"),
-      status = status
+      status = status, alt_text = alt_text
     )
   }
   do.call(rbind, out)
+}
+
+# Literal fig.alt / fig-alt text of a chunk; NA when it is an R expression,
+# set globally or via labs(alt = ...). A chunk drawing several figures may give
+# one text each, fig.alt = c("...", "..."): these are joined with " | ".
+chunk_alt_text <- function(header, optstr, body) {
+  txt <- header_alt(header)
+  if (is.na(txt)) {
+    q <- str_match(optstr, "fig[.-]alt\\s*[=:]\\s*(\"([^\"]*)\"|'([^']*)')")
+    txt <- coalesce_na(q[, 3], q[, 4])
+  }
+  if (is.na(txt)) {
+    y <- str_match(body, "^\\s*#\\|\\s*fig-alt:\\s*(\\S.*?)\\s*$")[, 2]
+    y <- y[!is.na(y)]
+    if (length(y) && !str_detect(y[1], "^!expr\\b")) txt <- str_remove_all(y[1], "^[\"']|[\"']$")
+  }
+  str_squish(txt)
+}
+
+# fig.alt in the chunk header, read with R's parser: kept when it is a string
+# or a c() of strings.
+header_alt <- function(header) {
+  opts <- str_match(header, "(?s)\\{(?:r|python)[ ,]*(.*)\\}\\s*$")[, 2]
+  if (is.na(opts) || !str_detect(opts, "fig\\.alt")) return(NA_character_)
+  call <- tryCatch(str2lang(paste0("f(", opts, ")")), error = function(e) NULL)
+  if (is.null(call)) return(NA_character_)
+  x <- as.list(call)[-1][["fig.alt"]]
+  if (is.call(x) && identical(x[[1]], as.name("c"))) x <- as.list(x)[-1]
+  if (!length(x) || !all(vapply(x, is.character, logical(1)))) return(NA_character_)
+  paste(unlist(x), collapse = " | ")
 }
 
 coalesce_na <- function(x, y) ifelse(is.na(x), y, x)
@@ -126,9 +160,10 @@ audit_images <- function(path, lines) {
   text <- paste(keep, collapse = "\n")
   line_of <- function(pos) str_count(str_sub(text, 1, pos), "\n") + 1
   out <- list()
-  add <- function(pos, what, status) {
+  add <- function(pos, what, status, alt_text) {
     out[[length(out) + 1]] <<- data.frame(file = path, line = line_of(pos),
-                                          type = "md-image", what = what, status = status)
+                                          type = "md-image", what = what, status = status,
+                                          alt_text = alt_text)
   }
   # Image text may hold one level of brackets, e.g. ![x[0] code](src).
   md <- "!\\[((?:[^\\[\\]]|\\[[^\\]]*\\])*)\\](\\(([^)\\s]*)[^)]*\\)|\\[[^\\]]*\\])(\\{[^}]*\\})?"
@@ -142,7 +177,7 @@ audit_images <- function(path, lines) {
               else if (!is.na(alt_val)) "decorative"
               else if (nzchar(str_trim(m[k, 2]))) "caption_only"
               else "none"
-    add(loc[k, 1], coalesce_na(m[k, 4], m[k, 3]), status)
+    add(loc[k, 1], coalesce_na(m[k, 4], m[k, 3]), status, alt_val)
   }
   html <- "<img\\b[^>]*>"
   loc <- str_locate_all(text, html)[[1]]
@@ -151,7 +186,8 @@ audit_images <- function(path, lines) {
     alt <- str_match(tags[k], "\\balt\\s*=\\s*(\"([^\"]*)\"|'([^']*)')")
     alt_val <- coalesce_na(alt[, 3], alt[, 4])
     status <- if (is.na(alt_val)) "none" else if (nzchar(str_trim(alt_val))) "alt" else "decorative"
-    add(loc[k, 1], coalesce_na(str_match(tags[k], "src\\s*=\\s*[\"']([^\"']*)")[, 2], tags[k]), status)
+    add(loc[k, 1], coalesce_na(str_match(tags[k], "src\\s*=\\s*[\"']([^\"']*)")[, 2], tags[k]),
+        status, alt_val)
   }
   do.call(rbind, out)
 }
@@ -172,11 +208,24 @@ single_repo <- dir.exists(".git")
 res$lesson <- if (single_repo) basename(getwd()) else str_split_i(res$file, "/", 1)
 # A caption is not a description, so caption_only counts as missing.
 res$missing <- res$status %in% c("none", "caption_only")
-res <- res[, c("lesson", "file", "line", "type", "what", "status", "missing")]
-miss <- res[res$missing, ]
+miss <- res[res$missing, c("lesson", "file", "line", "type", "what", "status")]
 miss <- miss[order(miss$file, miss$line), ]
-out <- if (length(commandArgs(TRUE))) commandArgs(TRUE)[1] else "alt-audit.csv"
-write.csv(miss[, names(miss) != "missing"], out, row.names = FALSE)
+args <- commandArgs(TRUE)
+out <- if (length(args)) args[1] else "alt-audit.csv"
+write.csv(miss, out, row.names = FALSE)
+
+# Figures that have alt text: its length in words (tokens holding a letter or
+# digit, so " | " separators and loose symbols are not counted), and whether
+# it holds a file name (e.g. "plot.png"), a sign it was filled in mechanically.
+# alt_text is NA when the text is not a literal (global fig.alt,
+# labs(alt = ...), expressions).
+has_alt <- res[res$status == "alt", c("lesson", "file", "line", "type", "what", "alt_text")]
+has_alt <- has_alt[order(has_alt$file, has_alt$line), ]
+has_alt$alt_words <- ifelse(is.na(has_alt$alt_text), NA, str_count(has_alt$alt_text, "\\S*[[:alnum:]]\\S*"))
+has_alt$has_file_ext <- str_detect(has_alt$alt_text,
+  "(?i)\\.(png|jpe?g|gif|svg|webp|bmp|tiff?|pdf)\\b")
+out_alt <- if (length(args) > 1) args[2] else str_replace(out, "(\\.csv)?$", "-text.csv")
+write.csv(has_alt, out_alt, row.names = FALSE)
 
 if (single_repo) {
   cat("\nFigures missing alt text:\n")
