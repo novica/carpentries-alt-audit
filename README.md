@@ -1,6 +1,6 @@
 # Carpentries alt text audit
 
-Finds figures without alt text in Carpentries lessons. The results are in [`alt-audit.csv`](alt-audit.csv).
+Finds figures without alt text in Carpentries lessons. The results are at https://novica.github.io/carpentries-alt-audit/.
 
 A figure counts as missing alt text when:
 
