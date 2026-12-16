@@ -60,19 +60,30 @@ classify_chunk <- function(code, objs) {
   if (any(str_detect(code, img_re))) kinds <- c(kinds, "image")
   if (any(str_detect(code, base_re))) kinds <- c(kinds, "base")
   for (st in statements(code)) {
-    m <- str_match(st, assign_re)
-    if (!is.na(m[, 2])) {
-      rhs <- str_remove(st, assign_re)
-      if (str_detect(rhs, gg_re) || uses_plot_obj(rhs, objs)) objs <- union(objs, m[, 2])
+    name <- str_match(st, assign_re)[, 2]
+    if (!is.na(name)) {
+      objs <- track_plot(objs, name, str_remove(st, assign_re))
       next
     }
-    pm <- str_match(st, paren_assign_re)
-    if (!is.na(pm[, 2]) && str_detect(st, gg_re)) objs <- union(objs, pm[, 2])
-    if (str_detect(st, "^\\s*ggsave\\(")) next
-    if (str_detect(st, gg_re) || str_detect(st, gg_combine_re)) kinds <- c(kinds, "ggplot")
-    else if (uses_plot_obj(st, objs)) kinds <- c(kinds, "ggplot-obj")
+    # (p <- ggplot(...)) both assigns and prints.
+    objs <- track_plot(objs, str_match(st, paren_assign_re)[, 2], st)
+    kinds <- c(kinds, statement_kind(st, objs))
   }
   list(kinds = unique(kinds), objs = objs)
+}
+
+# objs plus name, when value builds a ggplot or extends a known ggplot object.
+track_plot <- function(objs, name, value) {
+  if (is.na(name)) return(objs)
+  if (str_detect(value, gg_re) || uses_plot_obj(value, objs)) union(objs, name) else objs
+}
+
+# Figure kind one (non-assignment) statement draws, if any.
+statement_kind <- function(st, objs) {
+  if (str_detect(st, "^\\s*ggsave\\(")) return(character())
+  if (str_detect(st, gg_re) || str_detect(st, gg_combine_re)) return("ggplot")
+  if (uses_plot_obj(st, objs)) return("ggplot-obj")
+  character()
 }
 
 audit_chunks <- function(path, lines) {
@@ -81,38 +92,53 @@ audit_chunks <- function(path, lines) {
   objs <- character()
   out <- list()
   for (s in starts) {
-    e <- s + which(str_detect(lines[(s + 1):length(lines)], "^\\s*```+\\s*$"))[1]
-    if (is.na(e)) next
-    # A header may run over several lines, e.g. a fig.alt string with a line break.
-    h <- s
-    while (h < e - 1 && !str_detect(lines[h], "\\}\\s*$")) h <- h + 1
-    header <- paste(lines[s:h], collapse = "\n")
-    body <- if (e - 1 > h) lines[(h + 1):(e - 1)] else character()
-    optstr <- paste(c(header, str_subset(body, "^\\s*#\\|")), collapse = " ")
-    if (str_detect(optstr, "eval\\s*[=:]\\s*(FALSE|false|F\\b)")) next
-    code <- str_subset(body, "^\\s*#", negate = TRUE)
-    if (str_detect(header, "\\{python")) {
-      res <- list(kinds = if (any(str_detect(code, py_re))) "python" else character())
-    } else {
-      res <- classify_chunk(code, objs)
-      objs <- res$objs
-    }
-    hidden <- str_detect(optstr, "include\\s*[=:]\\s*(FALSE|false)") ||
-      str_detect(optstr, "fig[.-]show\\s*[=:]\\s*['\"]?hide")
-    if (hidden || !length(res$kinds)) next
-    alt_text <- chunk_alt_text(header, optstr, body)
-    status <- if (global_alt || str_detect(optstr, "fig[.-]alt") ||
-                  any(str_detect(body, "labs\\(.*\\balt\\s*="))) "alt"
-              else if (str_detect(optstr, "fig[.-]cap")) "caption_only"
-              else "none"
+    ch <- read_chunk(lines, s)
+    if (is.null(ch) || str_detect(ch$optstr, "eval\\s*[=:]\\s*(FALSE|false|F\\b)")) next
+    res <- chunk_kinds(ch, objs)
+    objs <- res$objs
+    if (chunk_hidden(ch$optstr) || !length(res$kinds)) next
     out[[length(out) + 1]] <- data.frame(
       file = path, line = s, type = "chunk",
-      what = paste0(coalesce_na(str_match(header, "\\{(?:r|python)[ ,]*([^,}= ]+)\\s*[,}]")[, 2], "<unnamed>"),
+      what = paste0(coalesce_na(str_match(ch$header, "\\{(?:r|python)[ ,]*([^,}= ]+)\\s*[,}]")[, 2], "<unnamed>"),
                     " [", paste(res$kinds, collapse = "+"), "]"),
-      status = status, alt_text = alt_text
+      status = chunk_status(ch, global_alt),
+      alt_text = chunk_alt_text(ch$header, ch$optstr, ch$body)
     )
   }
   do.call(rbind, out)
+}
+
+# Header, body and options (header plus #| lines) of the chunk starting at
+# line s; NULL when the chunk is never closed.
+read_chunk <- function(lines, s) {
+  e <- s + which(str_detect(lines[(s + 1):length(lines)], "^\\s*```+\\s*$"))[1]
+  if (is.na(e)) return(NULL)
+  # A header may run over several lines, e.g. a fig.alt string with a line break.
+  h <- s
+  while (h < e - 1 && !str_detect(lines[h], "\\}\\s*$")) h <- h + 1
+  header <- paste(lines[s:h], collapse = "\n")
+  body <- if (e - 1 > h) lines[(h + 1):(e - 1)] else character()
+  list(header = header, body = body,
+       optstr = paste(c(header, str_subset(body, "^\\s*#\\|")), collapse = " "))
+}
+
+# Figure kinds a chunk draws; updates the ggplot object names (R chunks only).
+chunk_kinds <- function(ch, objs) {
+  code <- str_subset(ch$body, "^\\s*#", negate = TRUE)
+  if (!str_detect(ch$header, "\\{python")) return(classify_chunk(code, objs))
+  list(kinds = if (any(str_detect(code, py_re))) "python" else character(), objs = objs)
+}
+
+chunk_hidden <- function(optstr) {
+  str_detect(optstr, "include\\s*[=:]\\s*(FALSE|false)") ||
+    str_detect(optstr, "fig[.-]show\\s*[=:]\\s*['\"]?hide")
+}
+
+chunk_status <- function(ch, global_alt) {
+  if (global_alt || str_detect(ch$optstr, "fig[.-]alt")) return("alt")
+  if (any(str_detect(ch$body, "labs\\(.*\\balt\\s*="))) return("alt")
+  if (str_detect(ch$optstr, "fig[.-]cap")) return("caption_only")
+  "none"
 }
 
 # Literal fig.alt / fig-alt text of a chunk; NA when it is an R expression,
@@ -147,17 +173,21 @@ header_alt <- function(header) {
 
 coalesce_na <- function(x, y) ifelse(is.na(x), y, x)
 
+# Image status from its alt attribute (NA when absent) and its image text.
+alt_status <- function(alt_val, caption = "") {
+  if (is.na(alt_val)) return(if (nzchar(str_trim(caption))) "caption_only" else "none")
+  if (nzchar(str_trim(alt_val))) "alt" else "decorative"
+}
+
+# Lines with code fences and inline code blanked out.
+blank_code <- function(lines) {
+  fence <- str_detect(lines, "^\\s*(```|~~~)")
+  lines[fence | cumsum(fence) %% 2 == 1] <- ""
+  str_remove_all(lines, "`[^`]*`")
+}
+
 audit_images <- function(path, lines) {
-  in_fence <- FALSE
-  keep <- lines
-  for (i in seq_along(lines)) {
-    if (str_detect(lines[i], "^\\s*(```|~~~)")) {
-      in_fence <- !in_fence
-      keep[i] <- ""
-    } else if (in_fence) keep[i] <- ""
-  }
-  keep <- str_remove_all(keep, "`[^`]*`")
-  text <- paste(keep, collapse = "\n")
+  text <- paste(blank_code(lines), collapse = "\n")
   line_of <- function(pos) str_count(str_sub(text, 1, pos), "\n") + 1
   out <- list()
   add <- function(pos, what, status, alt_text) {
@@ -172,12 +202,8 @@ audit_images <- function(path, lines) {
   for (k in seq_len(nrow(m))) {
     attrs <- coalesce_na(m[k, 5], "")
     alt <- str_match(attrs, "alt\\s*=\\s*(\"([^\"]*)\"|'([^']*)')")
-    alt_val <- coalesce_na(coalesce_na(alt[, 3], alt[, 4]), NA)
-    status <- if (!is.na(alt_val) && nzchar(str_trim(alt_val))) "alt"
-              else if (!is.na(alt_val)) "decorative"
-              else if (nzchar(str_trim(m[k, 2]))) "caption_only"
-              else "none"
-    add(loc[k, 1], coalesce_na(m[k, 4], m[k, 3]), status, alt_val)
+    alt_val <- coalesce_na(alt[, 3], alt[, 4])
+    add(loc[k, 1], coalesce_na(m[k, 4], m[k, 3]), alt_status(alt_val, m[k, 2]), alt_val)
   }
   html <- "<img\\b[^>]*>"
   loc <- str_locate_all(text, html)[[1]]
@@ -185,9 +211,8 @@ audit_images <- function(path, lines) {
   for (k in seq_along(tags)) {
     alt <- str_match(tags[k], "\\balt\\s*=\\s*(\"([^\"]*)\"|'([^']*)')")
     alt_val <- coalesce_na(alt[, 3], alt[, 4])
-    status <- if (is.na(alt_val)) "none" else if (nzchar(str_trim(alt_val))) "alt" else "decorative"
     add(loc[k, 1], coalesce_na(str_match(tags[k], "src\\s*=\\s*[\"']([^\"']*)")[, 2], tags[k]),
-        status, alt_val)
+        alt_status(alt_val), alt_val)
   }
   do.call(rbind, out)
 }
